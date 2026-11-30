@@ -24,6 +24,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock
 import kafka.network.DataPlaneAcceptor
 import kafka.raft.KafkaRaftManager
 import kafka.server.DynamicBrokerConfig._
+import kafka.server.share.SharePartitionManager
 import kafka.utils.Logging
 import org.apache.kafka.common.{Endpoint, Reconfigurable, Uuid}
 import org.apache.kafka.common.config.{ConfigDef, ConfigException, ConfigResource, SslConfigs}
@@ -35,6 +36,7 @@ import org.apache.kafka.common.utils.internals.LogContext
 import org.apache.kafka.common.utils.internals.BufferSupplier
 import org.apache.kafka.common.utils.Utils
 import org.apache.kafka.common.utils.internals.ConfigUtils
+import org.apache.kafka.coordinator.group.modern.share.ShareGroupConfig
 import org.apache.kafka.network.SocketServer
 import org.apache.kafka.raft.{KRaftConfigs, KafkaRaftClient}
 import org.apache.kafka.server.{DynamicThreadPool, ProcessRole}
@@ -1011,5 +1013,30 @@ class DynamicReplicationConfig(server: KafkaBroker) extends BrokerReconfigurable
 
   override def reconfigure(oldConfig: KafkaConfig, newConfig: KafkaConfig): Unit = {
     // Currently it is a noop for reconfiguring the dynamic config follower.fetch.last.tiered.offset.enable
+  }
+}
+
+/**
+ * Applies the changes to the broker's upper bound for the release backoff of share groups. The bound is read by
+ * the share partitions when a redelivery delay starts, hence a change applies to the delays which start after it.
+ * When the bound is set to 0, no share group delays redeliveries, hence the records which are waiting for their
+ * redelivery delay are made available immediately.
+ */
+class DynamicShareGroupConfig(sharePartitionManager: SharePartitionManager) extends BrokerReconfigurable with Logging {
+  override def reconfigurableConfigs: util.Set[String] = {
+    ShareGroupConfig.RECONFIGURABLE_CONFIGS
+  }
+
+  override def validateReconfiguration(newConfig: KafkaConfig): Unit = {
+    // The value is validated by the definition of the config.
+  }
+
+  override def reconfigure(oldConfig: KafkaConfig, newConfig: KafkaConfig): Unit = {
+    val oldMaxReleaseBackoffMs = oldConfig.shareGroupConfig.shareGroupMaxReleaseBackoffMs
+    val newMaxReleaseBackoffMs = newConfig.shareGroupConfig.shareGroupMaxReleaseBackoffMs
+    if (newMaxReleaseBackoffMs != oldMaxReleaseBackoffMs) {
+      info(s"Updating ${ShareGroupConfig.SHARE_GROUP_MAX_RELEASE_BACKOFF_MS_CONFIG} from $oldMaxReleaseBackoffMs to $newMaxReleaseBackoffMs")
+      sharePartitionManager.onMaxReleaseBackoffUpdate(newMaxReleaseBackoffMs)
+    }
   }
 }

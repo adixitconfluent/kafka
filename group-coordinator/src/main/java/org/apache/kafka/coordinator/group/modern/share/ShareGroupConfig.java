@@ -23,6 +23,7 @@ import org.apache.kafka.coordinator.group.GroupCoordinatorConfig;
 
 import java.util.Arrays;
 import java.util.Map;
+import java.util.Set;
 
 import static org.apache.kafka.common.config.ConfigDef.Importance.MEDIUM;
 import static org.apache.kafka.common.config.ConfigDef.Range.atLeast;
@@ -73,7 +74,9 @@ public class ShareGroupConfig {
     public static final int SHARE_GROUP_MAX_RELEASE_BACKOFF_MS_DEFAULT = 60000;
     public static final String SHARE_GROUP_MAX_RELEASE_BACKOFF_MS_DOC = "The maximum value of the group configurations share.release.backoff.ms " +
         "and share.release.backoff.max.ms in milliseconds, and so the longest delay before a record delivered to a share group is " +
-        "delivered again. It is also the default of share.release.backoff.max.ms. A value of 0 turns off the delay for all share groups.";
+        "delivered again. If it is lowered, group values above it, including the defaults, are capped to it. It is also the default " +
+        "of share.release.backoff.max.ms. A value of 0 turns off the delay for all share groups, and makes the records which are " +
+        "waiting available immediately.";
 
     public static final String SHARE_FETCH_PURGATORY_PURGE_INTERVAL_REQUESTS_CONFIG = "share.fetch.purgatory.purge.interval.requests";
     public static final int SHARE_FETCH_PURGATORY_PURGE_INTERVAL_REQUESTS_DEFAULT = 1000;
@@ -92,6 +95,13 @@ public class ShareGroupConfig {
     public static final String SHARE_GROUP_DLQ_MANAGER_CLASS_NAME_DEFAULT = "org.apache.kafka.server.share.dlq.DefaultShareGroupDLQManager";
     public static final String SHARE_GROUP_DLQ_MANAGER_CLASS_NAME_DOC = "The fully qualified name of a class which implements " +
         "the <code>org.apache.kafka.server.share.dlq.ShareGroupDLQManager</code> interface.";
+
+    /**
+     * The share group configs which can be updated dynamically, as cluster-wide defaults or for each broker.
+     */
+    public static final Set<String> RECONFIGURABLE_CONFIGS = Set.of(
+        SHARE_GROUP_MAX_RELEASE_BACKOFF_MS_CONFIG
+    );
 
     public static final ConfigDef CONFIG_DEF = new ConfigDef()
             .define(SHARE_GROUP_DELIVERY_COUNT_LIMIT_CONFIG, INT, SHARE_GROUP_DELIVERY_COUNT_LIMIT_DEFAULT, between(2, 10), MEDIUM, SHARE_GROUP_DELIVERY_COUNT_LIMIT_DOC)
@@ -118,7 +128,6 @@ public class ShareGroupConfig {
     private final int shareGroupRecordLockDurationMs;
     private final int shareGroupMaxRecordLockDurationMs;
     private final int shareGroupMinRecordLockDurationMs;
-    private final int shareGroupMaxReleaseBackoffMs;
     private final int shareFetchPurgatoryPurgeIntervalRequests;
     private final int shareGroupMaxShareSessions;
     private final String shareGroupPersisterClassName;
@@ -136,7 +145,6 @@ public class ShareGroupConfig {
         shareGroupRecordLockDurationMs = config.getInt(ShareGroupConfig.SHARE_GROUP_RECORD_LOCK_DURATION_MS_CONFIG);
         shareGroupMaxRecordLockDurationMs = config.getInt(ShareGroupConfig.SHARE_GROUP_MAX_RECORD_LOCK_DURATION_MS_CONFIG);
         shareGroupMinRecordLockDurationMs = config.getInt(ShareGroupConfig.SHARE_GROUP_MIN_RECORD_LOCK_DURATION_MS_CONFIG);
-        shareGroupMaxReleaseBackoffMs = config.getInt(ShareGroupConfig.SHARE_GROUP_MAX_RELEASE_BACKOFF_MS_CONFIG);
         shareFetchPurgatoryPurgeIntervalRequests = config.getInt(ShareGroupConfig.SHARE_FETCH_PURGATORY_PURGE_INTERVAL_REQUESTS_CONFIG);
         shareGroupMaxShareSessions = config.getInt(ShareGroupConfig.SHARE_GROUP_MAX_SHARE_SESSIONS_CONFIG);
         shareGroupPersisterClassName = config.getString(ShareGroupConfig.SHARE_GROUP_PERSISTER_CLASS_NAME_CONFIG);
@@ -191,8 +199,12 @@ public class ShareGroupConfig {
         return shareGroupMinRecordLockDurationMs;
     }
 
+    /**
+     * The maximum release backoff is a dynamic config, hence it is read from the config on each call. When the
+     * config is a {@code KafkaConfig}, the value is the current one, including any dynamic update.
+     */
     public int shareGroupMaxReleaseBackoffMs() {
-        return shareGroupMaxReleaseBackoffMs;
+        return config.getInt(ShareGroupConfig.SHARE_GROUP_MAX_RELEASE_BACKOFF_MS_CONFIG);
     }
 
     public int shareFetchPurgatoryPurgeIntervalRequests() {

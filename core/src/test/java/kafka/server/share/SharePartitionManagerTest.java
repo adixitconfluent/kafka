@@ -52,7 +52,6 @@ import org.apache.kafka.common.requests.ShareRequestMetadata;
 import org.apache.kafka.common.utils.Time;
 import org.apache.kafka.common.utils.internals.ImplicitLinkedHashCollection;
 import org.apache.kafka.coordinator.group.GroupConfigManager;
-import org.apache.kafka.coordinator.group.modern.share.ShareGroupConfig;
 import org.apache.kafka.coordinator.group.modern.share.ShareGroupConfigProvider;
 import org.apache.kafka.server.common.ShareVersion;
 import org.apache.kafka.server.purgatory.DelayedOperationKey;
@@ -3016,6 +3015,111 @@ public class SharePartitionManagerTest {
     }
 
     @Test
+    public void testOnGroupConfigUpdateReleasesRedeliveryDelaysWhenDelayIsOff() {
+        SharePartition sp0 = mock(SharePartition.class);
+        SharePartition sp1 = mock(SharePartition.class);
+        SharePartition otherGroupSp = mock(SharePartition.class);
+        SharePartitionCache partitionCache = new SharePartitionCache();
+        partitionCache.computeIfAbsent(new SharePartitionKey("grp", new TopicIdPartition(Uuid.randomUuid(), new TopicPartition("foo", 0))), k -> sp0);
+        partitionCache.computeIfAbsent(new SharePartitionKey("grp", new TopicIdPartition(Uuid.randomUuid(), new TopicPartition("foo", 1))), k -> sp1);
+        partitionCache.computeIfAbsent(new SharePartitionKey("other", new TopicIdPartition(Uuid.randomUuid(), new TopicPartition("foo", 0))), k -> otherGroupSp);
+        ShareGroupConfigProvider configProvider = mock(ShareGroupConfigProvider.class);
+        when(configProvider.isReleaseBackoffEnabled("grp")).thenReturn(false);
+        sharePartitionManager = SharePartitionManagerBuilder.builder()
+            .withPartitionCache(partitionCache)
+            .withConfigProvider(configProvider)
+            .build();
+
+        // The group no longer delays redeliveries, hence the records of its share partitions are released.
+        sharePartitionManager.onGroupConfigUpdate("grp");
+        Mockito.verify(sp0, times(1)).releaseRedeliveryDelays();
+        Mockito.verify(sp1, times(1)).releaseRedeliveryDelays();
+        Mockito.verify(otherGroupSp, never()).releaseRedeliveryDelays();
+    }
+
+    @Test
+    public void testOnGroupConfigUpdateKeepsRedeliveryDelaysWhenDelayIsOn() {
+        SharePartition sp0 = mock(SharePartition.class);
+        SharePartitionCache partitionCache = new SharePartitionCache();
+        partitionCache.computeIfAbsent(new SharePartitionKey("grp", new TopicIdPartition(Uuid.randomUuid(), new TopicPartition("foo", 0))), k -> sp0);
+        ShareGroupConfigProvider configProvider = mock(ShareGroupConfigProvider.class);
+        when(configProvider.isReleaseBackoffEnabled("grp")).thenReturn(true);
+        Timer timer = mock(Timer.class);
+        sharePartitionManager = SharePartitionManagerBuilder.builder()
+            .withPartitionCache(partitionCache)
+            .withConfigProvider(configProvider)
+            .withTimer(timer)
+            .build();
+
+        // Other config changes do not affect the records which are waiting for their redelivery delay.
+        sharePartitionManager.onGroupConfigUpdate("grp");
+        Mockito.verify(sp0, never()).releaseRedeliveryDelays();
+        Mockito.verify(timer, never()).add(any());
+
+        // A group without share partitions on this broker has no records to release.
+        when(configProvider.isReleaseBackoffEnabled("unknown")).thenReturn(false);
+        sharePartitionManager.onGroupConfigUpdate("unknown");
+        Mockito.verify(timer, never()).add(any());
+    }
+
+    @Test
+    public void testOnGroupConfigUpdateReleasesRedeliveryDelaysOnTimerThread() {
+        SharePartition sp0 = mock(SharePartition.class);
+        SharePartition sp1 = mock(SharePartition.class);
+        SharePartitionKey sp0Key = new SharePartitionKey("grp", new TopicIdPartition(Uuid.randomUuid(), new TopicPartition("foo", 0)));
+        SharePartitionKey sp1Key = new SharePartitionKey("grp", new TopicIdPartition(Uuid.randomUuid(), new TopicPartition("foo", 1)));
+        SharePartitionCache partitionCache = new SharePartitionCache();
+        partitionCache.computeIfAbsent(sp0Key, k -> sp0);
+        partitionCache.computeIfAbsent(sp1Key, k -> sp1);
+        ShareGroupConfigProvider configProvider = mock(ShareGroupConfigProvider.class);
+        when(configProvider.isReleaseBackoffEnabled("grp")).thenReturn(false);
+        Timer timer = mock(Timer.class);
+        sharePartitionManager = SharePartitionManagerBuilder.builder()
+            .withPartitionCache(partitionCache)
+            .withConfigProvider(configProvider)
+            .withTimer(timer)
+            .build();
+
+        // The records are released by a timer task, not on the thread which processes the config change.
+        sharePartitionManager.onGroupConfigUpdate("grp");
+        ArgumentCaptor<TimerTask> timerTaskCaptor = ArgumentCaptor.forClass(TimerTask.class);
+        Mockito.verify(timer, times(1)).add(timerTaskCaptor.capture());
+        assertEquals(0, timerTaskCaptor.getValue().delayMs);
+        Mockito.verify(sp0, never()).releaseRedeliveryDelays();
+        Mockito.verify(sp1, never()).releaseRedeliveryDelays();
+
+        // The delay is turned on again before the task runs, which still releases the records which were waiting.
+        // A share partition which is removed from the cache in the meantime is skipped.
+        when(configProvider.isReleaseBackoffEnabled("grp")).thenReturn(true);
+        partitionCache.remove(sp1Key);
+        timerTaskCaptor.getValue().run();
+        Mockito.verify(sp0, times(1)).releaseRedeliveryDelays();
+        Mockito.verify(sp1, never()).releaseRedeliveryDelays();
+    }
+
+    @Test
+    public void testOnMaxReleaseBackoffUpdate() {
+        SharePartition sp0 = mock(SharePartition.class);
+        SharePartition sp1 = mock(SharePartition.class);
+        SharePartitionCache partitionCache = new SharePartitionCache();
+        partitionCache.computeIfAbsent(new SharePartitionKey("grp1", new TopicIdPartition(Uuid.randomUuid(), new TopicPartition("foo", 0))), k -> sp0);
+        partitionCache.computeIfAbsent(new SharePartitionKey("grp2", new TopicIdPartition(Uuid.randomUuid(), new TopicPartition("foo", 0))), k -> sp1);
+        sharePartitionManager = SharePartitionManagerBuilder.builder()
+            .withPartitionCache(partitionCache)
+            .build();
+
+        // Lowering the broker's upper bound does not affect the records which are waiting for their delay.
+        sharePartitionManager.onMaxReleaseBackoffUpdate(1000);
+        Mockito.verify(sp0, never()).releaseRedeliveryDelays();
+        Mockito.verify(sp1, never()).releaseRedeliveryDelays();
+
+        // An upper bound of 0 turns off the delay for all share groups, hence their records are released.
+        sharePartitionManager.onMaxReleaseBackoffUpdate(0);
+        Mockito.verify(sp0, times(1)).releaseRedeliveryDelays();
+        Mockito.verify(sp1, times(1)).releaseRedeliveryDelays();
+    }
+
+    @Test
     public void testShareGroupListener() {
         String groupId = "grp";
         TopicIdPartition tp0 = new TopicIdPartition(Uuid.randomUuid(), new TopicPartition("foo", 0));
@@ -3367,6 +3471,7 @@ public class SharePartitionManagerTest {
         private BrokerTopicStats brokerTopicStats;
         private Supplier<Boolean> shareGroupDlqEnableSupplier = () -> false;
         private ShareGroupDLQManager shareGroupDLQManager = new NoOpShareGroupDLQManager();
+        private ShareGroupConfigProvider configProvider = new ShareGroupConfigProvider(mock(GroupConfigManager.class));
 
         private SharePartitionManagerBuilder withReplicaManager(ReplicaManager replicaManager) {
             this.replicaManager = replicaManager;
@@ -3413,6 +3518,11 @@ public class SharePartitionManagerTest {
             return this;
         }
 
+        private SharePartitionManagerBuilder withConfigProvider(ShareGroupConfigProvider configProvider) {
+            this.configProvider = configProvider;
+            return this;
+        }
+
         public static SharePartitionManagerBuilder builder() {
             return new SharePartitionManagerBuilder();
         }
@@ -3429,10 +3539,9 @@ public class SharePartitionManagerTest {
                 timer,
                 MAX_DELIVERY_COUNT,
                 MAX_IN_FLIGHT_MESSAGES,
-                ShareGroupConfig.SHARE_GROUP_MAX_RELEASE_BACKOFF_MS_DEFAULT,
                 REMOTE_FETCH_MAX_WAIT_MS,
                 persister,
-                new ShareGroupConfigProvider(mock(GroupConfigManager.class)),
+                configProvider,
                 shareGroupMetrics,
                 brokerTopicStats,
                 shareGroupDlqEnableSupplier,

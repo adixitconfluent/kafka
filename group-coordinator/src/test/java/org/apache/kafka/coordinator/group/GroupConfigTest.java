@@ -58,7 +58,6 @@ import static org.apache.kafka.coordinator.group.GroupCoordinatorConfig.STREAMS_
 import static org.apache.kafka.coordinator.group.modern.share.ShareGroupConfig.SHARE_GROUP_MAX_DELIVERY_COUNT_LIMIT_DEFAULT;
 import static org.apache.kafka.coordinator.group.modern.share.ShareGroupConfig.SHARE_GROUP_MAX_PARTITION_MAX_RECORD_LOCKS_DEFAULT;
 import static org.apache.kafka.coordinator.group.modern.share.ShareGroupConfig.SHARE_GROUP_MAX_RECORD_LOCK_DURATION_MS_DEFAULT;
-import static org.apache.kafka.coordinator.group.modern.share.ShareGroupConfig.SHARE_GROUP_MAX_RELEASE_BACKOFF_MS_DEFAULT;
 import static org.apache.kafka.coordinator.group.modern.share.ShareGroupConfig.SHARE_GROUP_MIN_DELIVERY_COUNT_LIMIT_DEFAULT;
 import static org.apache.kafka.coordinator.group.modern.share.ShareGroupConfig.SHARE_GROUP_MIN_PARTITION_MAX_RECORD_LOCKS_DEFAULT;
 import static org.apache.kafka.coordinator.group.modern.share.ShareGroupConfig.SHARE_GROUP_MIN_RECORD_LOCK_DURATION_MS_DEFAULT;
@@ -108,8 +107,8 @@ public class GroupConfigTest {
                 assertPropertyInvalid(name, "not_a_number", "-0.1", "1.2");
             } else if (GroupConfig.SHARE_RELEASE_BACKOFF_MS_CONFIG.equals(name)) {
                 assertPropertyInvalid(name, "not_a_number", "-1", "1.2");
-            } else if (GroupConfig.SHARE_RELEASE_BACKOFF_EXPONENTIAL_ENABLE_CONFIG.equals(name)) {
-                assertPropertyInvalid(name, "not_a_boolean", "1");
+            } else if (GroupConfig.SHARE_RELEASE_BACKOFF_MODE_CONFIG.equals(name)) {
+                assertPropertyInvalid(name, "hello", "1", "true");
             } else if (GroupConfig.SHARE_RELEASE_BACKOFF_MAX_MS_CONFIG.equals(name)) {
                 assertPropertyInvalid(name, "not_a_number", "-1", "1.2");
             } else if (GroupConfig.SHARE_AUTO_OFFSET_RESET_CONFIG.equals(name)) {
@@ -480,9 +479,9 @@ public class GroupConfigTest {
             Arguments.of(GroupConfig.SHARE_PARTITION_MAX_RECORD_LOCKS_CONFIG, "11000",
                 "share.partition.max.record.locks must be in the range 100 to 10000 inclusive."),
             Arguments.of(GroupConfig.SHARE_RELEASE_BACKOFF_MS_CONFIG, "70000",
-                "share.release.backoff.ms must be less than or equal to 60000"),
+                "share.release.backoff.ms must be less than or equal to group.share.max.release.backoff.ms, which is 60000"),
             Arguments.of(GroupConfig.SHARE_RELEASE_BACKOFF_MAX_MS_CONFIG, "70000",
-                "share.release.backoff.max.ms must be less than or equal to 60000"),
+                "share.release.backoff.max.ms must be less than or equal to group.share.max.release.backoff.ms, which is 60000"),
             Arguments.of(GroupConfig.SHARE_ASSIGNMENT_INTERVAL_MS_CONFIG, "500",
                 "share.assignment.interval.ms must be in the range 1000 to 15000 inclusive."),
             Arguments.of(GroupConfig.SHARE_ASSIGNMENT_INTERVAL_MS_CONFIG, "20000",
@@ -592,8 +591,8 @@ public class GroupConfigTest {
         assertEquals(Optional.empty(), config.shareRecordLockDurationMs());
         assertEquals(Optional.empty(), config.shareDeliveryCountLimit());
         assertEquals(Optional.empty(), config.sharePartitionMaxRecordLocks());
+        assertEquals(Optional.empty(), config.shareReleaseBackoffMode());
         assertEquals(Optional.empty(), config.shareReleaseBackoffMs());
-        assertEquals(Optional.empty(), config.shareReleaseBackoffExponentialEnable());
         assertEquals(Optional.empty(), config.shareReleaseBackoffMaxMs());
         assertEquals(Optional.empty(), config.shareAutoOffsetReset());
         assertEquals(Optional.empty(), config.shareAssignmentIntervalMs());
@@ -629,8 +628,8 @@ public class GroupConfigTest {
         props.put(GroupConfig.SHARE_RECORD_LOCK_DURATION_MS_CONFIG, "20000");
         props.put(GroupConfig.SHARE_DELIVERY_COUNT_LIMIT_CONFIG, "5");
         props.put(GroupConfig.SHARE_PARTITION_MAX_RECORD_LOCKS_CONFIG, "1000");
+        props.put(GroupConfig.SHARE_RELEASE_BACKOFF_MODE_CONFIG, "exponential");
         props.put(GroupConfig.SHARE_RELEASE_BACKOFF_MS_CONFIG, "5000");
-        props.put(GroupConfig.SHARE_RELEASE_BACKOFF_EXPONENTIAL_ENABLE_CONFIG, "true");
         props.put(GroupConfig.SHARE_RELEASE_BACKOFF_MAX_MS_CONFIG, "30000");
         props.put(GroupConfig.SHARE_AUTO_OFFSET_RESET_CONFIG, "earliest");
         props.put(GroupConfig.SHARE_ASSIGNMENT_INTERVAL_MS_CONFIG, "2500");
@@ -662,8 +661,8 @@ public class GroupConfigTest {
         assertEquals(Optional.of(20000), config.shareRecordLockDurationMs());
         assertEquals(Optional.of(5), config.shareDeliveryCountLimit());
         assertEquals(Optional.of(1000), config.sharePartitionMaxRecordLocks());
+        assertEquals(Optional.of(ShareGroupReleaseBackoffMode.EXPONENTIAL), config.shareReleaseBackoffMode());
         assertEquals(Optional.of(5000), config.shareReleaseBackoffMs());
-        assertEquals(Optional.of(true), config.shareReleaseBackoffExponentialEnable());
         assertEquals(Optional.of(30000), config.shareReleaseBackoffMaxMs());
         assertEquals(Optional.of(ShareGroupAutoOffsetResetStrategy.EARLIEST), config.shareAutoOffsetReset());
         assertEquals(Optional.of(2500), config.shareAssignmentIntervalMs());
@@ -828,14 +827,6 @@ public class GroupConfigTest {
     private static Stream<Arguments> maxBoundedConfigs() {
         return Stream.of(
             Arguments.of(
-                GroupConfig.SHARE_RELEASE_BACKOFF_MS_CONFIG,
-                70000, SHARE_GROUP_MAX_RELEASE_BACKOFF_MS_DEFAULT
-            ),
-            Arguments.of(
-                GroupConfig.SHARE_RELEASE_BACKOFF_MAX_MS_CONFIG,
-                70000, SHARE_GROUP_MAX_RELEASE_BACKOFF_MS_DEFAULT
-            ),
-            Arguments.of(
                 GroupConfig.STREAMS_NUM_STANDBY_REPLICAS_CONFIG,
                 5, STREAMS_GROUP_MAX_STANDBY_REPLICAS_DEFAULT
             ),
@@ -925,15 +916,35 @@ public class GroupConfigTest {
     }
 
     @Test
+    public void testReleaseBackoffModeValues() {
+        // The mode is case-insensitive.
+        for (String mode : List.of("off", "fixed", "exponential", "OFF", "Fixed", "EXPONENTIAL")) {
+            GroupConfig config = new GroupConfig(Map.of(GroupConfig.SHARE_RELEASE_BACKOFF_MODE_CONFIG, mode));
+            assertEquals(Optional.of(ShareGroupReleaseBackoffMode.fromString(mode)), config.shareReleaseBackoffMode());
+            assertDoesNotThrow(() -> GroupConfig.validate(Map.of(GroupConfig.SHARE_RELEASE_BACKOFF_MODE_CONFIG, mode),
+                createGroupCoordinatorConfig(), createShareGroupConfig()));
+        }
+        assertThrows(ConfigException.class, () -> GroupConfig.validate(Map.of(
+            GroupConfig.SHARE_RELEASE_BACKOFF_MODE_CONFIG, "linear"), createGroupCoordinatorConfig(), createShareGroupConfig()));
+
+        // The delay is off by default, and the release backoff is 2 seconds.
+        assertEquals("off", GroupConfig.SHARE_RELEASE_BACKOFF_MODE_DEFAULT);
+        assertEquals(2000, GroupConfig.SHARE_RELEASE_BACKOFF_MS_DEFAULT);
+        GroupConfig defaults = new GroupConfig(Map.of());
+        assertEquals("off", defaults.getString(GroupConfig.SHARE_RELEASE_BACKOFF_MODE_CONFIG));
+        assertEquals(2000, defaults.getInt(GroupConfig.SHARE_RELEASE_BACKOFF_MS_CONFIG));
+    }
+
+    @Test
     public void testReleaseBackoffValidation() {
         ShareGroupConfig shareGroupConfig = ShareGroupConfig.fromProps(Map.of(
             ShareGroupConfig.SHARE_GROUP_MAX_RELEASE_BACKOFF_MS_CONFIG, 10000));
 
         // The release backoff may exceed the maximum release backoff, which makes every delay the maximum
-        // when exponential backoff is enabled.
+        // in the exponential mode.
         assertDoesNotThrow(() -> GroupConfig.validate(Map.of(
+            GroupConfig.SHARE_RELEASE_BACKOFF_MODE_CONFIG, "exponential",
             GroupConfig.SHARE_RELEASE_BACKOFF_MS_CONFIG, "10000",
-            GroupConfig.SHARE_RELEASE_BACKOFF_EXPONENTIAL_ENABLE_CONFIG, "true",
             GroupConfig.SHARE_RELEASE_BACKOFF_MAX_MS_CONFIG, "5000"
         ), createGroupCoordinatorConfig(), shareGroupConfig));
 
@@ -953,24 +964,51 @@ public class GroupConfigTest {
     }
 
     @Test
-    public void testEvaluateReleaseBackoffWhenBrokerTurnsOffDelay() {
-        // The group values are capped to 0 if the broker maximum is lowered to 0 after they are set.
+    public void testReleaseBackoffValidationOnlyOfChangedValues() {
+        // The broker maximum was lowered to 10000 after the group set its release backoffs above it.
+        ShareGroupConfig shareGroupConfig = ShareGroupConfig.fromProps(Map.of(
+            ShareGroupConfig.SHARE_GROUP_MAX_RELEASE_BACKOFF_MS_CONFIG, 10000));
+        Map<String, String> existing = Map.of(
+            GroupConfig.SHARE_RELEASE_BACKOFF_MODE_CONFIG, "exponential",
+            GroupConfig.SHARE_RELEASE_BACKOFF_MS_CONFIG, "20000",
+            GroupConfig.SHARE_RELEASE_BACKOFF_MAX_MS_CONFIG, "30000");
+
+        // The values above the maximum which are not changed do not prevent other configs from being altered.
+        Map<String, String> modeOff = new HashMap<>(existing);
+        modeOff.put(GroupConfig.SHARE_RELEASE_BACKOFF_MODE_CONFIG, "off");
+        assertDoesNotThrow(() -> GroupConfig.validate(modeOff, existing, createGroupCoordinatorConfig(), shareGroupConfig));
+
+        // A value which is changed is validated against the current maximum.
+        Map<String, String> lowerBackoff = new HashMap<>(existing);
+        lowerBackoff.put(GroupConfig.SHARE_RELEASE_BACKOFF_MS_CONFIG, "15000");
+        assertThrows(InvalidConfigurationException.class,
+            () -> GroupConfig.validate(lowerBackoff, existing, createGroupCoordinatorConfig(), shareGroupConfig));
+        lowerBackoff.put(GroupConfig.SHARE_RELEASE_BACKOFF_MS_CONFIG, "10000");
+        assertDoesNotThrow(() -> GroupConfig.validate(lowerBackoff, existing, createGroupCoordinatorConfig(), shareGroupConfig));
+
+        // Without the existing values, every value is validated.
+        assertThrows(InvalidConfigurationException.class,
+            () -> GroupConfig.validate(modeOff, createGroupCoordinatorConfig(), shareGroupConfig));
+    }
+
+    @Test
+    public void testEvaluateDoesNotCapReleaseBackoff() {
+        // The release backoffs are capped to the broker maximum when they are used, because it is a dynamic broker
+        // config, hence the group values are kept as they are.
         Properties props = new Properties();
+        props.put(GroupConfig.SHARE_RELEASE_BACKOFF_MODE_CONFIG, "exponential");
         props.put(GroupConfig.SHARE_RELEASE_BACKOFF_MS_CONFIG, 5000);
-        props.put(GroupConfig.SHARE_RELEASE_BACKOFF_EXPONENTIAL_ENABLE_CONFIG, true);
         props.put(GroupConfig.SHARE_RELEASE_BACKOFF_MAX_MS_CONFIG, 20000);
         Properties result = GroupConfig.evaluate(props, "test-group", GroupCoordinatorConfig.fromProps(new HashMap<>()),
             ShareGroupConfig.fromProps(Map.of(ShareGroupConfig.SHARE_GROUP_MAX_RELEASE_BACKOFF_MS_CONFIG, 0)));
-        assertEquals(0, result.get(GroupConfig.SHARE_RELEASE_BACKOFF_MS_CONFIG));
-        assertEquals(true, result.get(GroupConfig.SHARE_RELEASE_BACKOFF_EXPONENTIAL_ENABLE_CONFIG));
-        assertEquals(0, result.get(GroupConfig.SHARE_RELEASE_BACKOFF_MAX_MS_CONFIG));
+        assertEquals(props, result);
     }
 
     @Test
     public void testReleaseBackoffSynonyms() {
         // Only the maximum release backoff takes its default from the broker, as its upper bound.
+        assertEquals(Optional.empty(), GroupConfig.brokerSynonym(GroupConfig.SHARE_RELEASE_BACKOFF_MODE_CONFIG));
         assertEquals(Optional.empty(), GroupConfig.brokerSynonym(GroupConfig.SHARE_RELEASE_BACKOFF_MS_CONFIG));
-        assertEquals(Optional.empty(), GroupConfig.brokerSynonym(GroupConfig.SHARE_RELEASE_BACKOFF_EXPONENTIAL_ENABLE_CONFIG));
         assertEquals(Optional.of(ShareGroupConfig.SHARE_GROUP_MAX_RELEASE_BACKOFF_MS_CONFIG),
             GroupConfig.brokerSynonym(GroupConfig.SHARE_RELEASE_BACKOFF_MAX_MS_CONFIG));
     }

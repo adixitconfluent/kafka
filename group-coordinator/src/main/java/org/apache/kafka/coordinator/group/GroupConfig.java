@@ -22,6 +22,7 @@ import org.apache.kafka.common.config.AbstractConfig;
 import org.apache.kafka.common.config.ConfigDef;
 import org.apache.kafka.common.config.ConfigDef.Type;
 import org.apache.kafka.common.errors.InvalidConfigurationException;
+import org.apache.kafka.common.utils.Utils;
 import org.apache.kafka.coordinator.group.modern.share.ShareGroupConfig;
 
 import org.slf4j.Logger;
@@ -30,6 +31,7 @@ import org.slf4j.LoggerFactory;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
@@ -70,22 +72,26 @@ public final class GroupConfig extends AbstractConfig {
 
     public static final String SHARE_PARTITION_MAX_RECORD_LOCKS_CONFIG = "share.partition.max.record.locks";
 
-    public static final String SHARE_RELEASE_BACKOFF_MS_CONFIG = "share.release.backoff.ms";
-    public static final int SHARE_RELEASE_BACKOFF_MS_DEFAULT = 0;
-    public static final String SHARE_RELEASE_BACKOFF_MS_DOC = "The time in milliseconds a record waits before its next delivery attempt, " +
-        "after a share consumer releases it, its acquisition lock times out, or the share consumer holding it disconnects without " +
-        "closing. A value of 0 makes the record available immediately. A record which reaches the delivery count limit does not wait.";
+    public static final String SHARE_RELEASE_BACKOFF_MODE_CONFIG = "share.release.backoff.mode";
+    public static final String SHARE_RELEASE_BACKOFF_MODE_DEFAULT = ShareGroupReleaseBackoffMode.OFF.toString();
+    public static final String SHARE_RELEASE_BACKOFF_MODE_DOC = "Whether a record waits before its next delivery attempt, and for how long, " +
+        "after a share consumer releases it, its acquisition lock times out, or the share consumer holding it disconnects without closing. " +
+        "<code>off</code>: the record is available immediately. <code>fixed</code>: every wait is share.release.backoff.ms, without jitter. " +
+        "<code>exponential</code>: the first wait is share.release.backoff.ms, and each further wait doubles, up to share.release.backoff.max.ms, " +
+        "with random jitter of up to 20%. A record which reaches the delivery count limit does not wait. When the wait is turned off, " +
+        "for example by setting this to <code>off</code>, the records which are waiting are available immediately.";
 
-    public static final String SHARE_RELEASE_BACKOFF_EXPONENTIAL_ENABLE_CONFIG = "share.release.backoff.exponential.enable";
-    public static final boolean SHARE_RELEASE_BACKOFF_EXPONENTIAL_ENABLE_DEFAULT = false;
-    public static final String SHARE_RELEASE_BACKOFF_EXPONENTIAL_ENABLE_DOC = "Whether the time a record waits before its next delivery " +
-        "attempt doubles with each further attempt, up to share.release.backoff.max.ms, with random jitter of up to 20%. " +
-        "If false, every wait is share.release.backoff.ms, without jitter.";
+    public static final String SHARE_RELEASE_BACKOFF_MS_CONFIG = "share.release.backoff.ms";
+    public static final int SHARE_RELEASE_BACKOFF_MS_DEFAULT = 2000;
+    public static final String SHARE_RELEASE_BACKOFF_MS_DOC = "The time in milliseconds a record waits before its next delivery attempt " +
+        "when share.release.backoff.mode is <code>fixed</code>, and the first wait when it is <code>exponential</code>. " +
+        "It is at most group.share.max.release.backoff.ms, which caps it if it is lowered.";
 
     public static final String SHARE_RELEASE_BACKOFF_MAX_MS_CONFIG = "share.release.backoff.max.ms";
     public static final String SHARE_RELEASE_BACKOFF_MAX_MS_DOC = "The longest time in milliseconds a record waits before its next delivery " +
-        "attempt when exponential backoff is enabled. If share.release.backoff.ms is greater than or equal to this value, every wait " +
-        "is this value, without jitter. It has no effect when exponential backoff is disabled.";
+        "attempt when share.release.backoff.mode is <code>exponential</code>. If share.release.backoff.ms is greater than or equal to " +
+        "this value, every wait is this value, without jitter. It has no effect otherwise. The default is the value of " +
+        "group.share.max.release.backoff.ms, which caps it if it is lowered.";
 
     public static final String SHARE_AUTO_OFFSET_RESET_CONFIG = "share.auto.offset.reset";
     public static final String SHARE_AUTO_OFFSET_RESET_DEFAULT = ShareGroupAutoOffsetResetStrategy.LATEST.name();
@@ -163,9 +169,9 @@ public final class GroupConfig extends AbstractConfig {
 
     private final Optional<Integer> sharePartitionMaxRecordLocks;
 
-    private final Optional<Integer> shareReleaseBackoffMs;
+    private final Optional<ShareGroupReleaseBackoffMode> shareReleaseBackoffMode;
 
-    private final Optional<Boolean> shareReleaseBackoffExponentialEnable;
+    private final Optional<Integer> shareReleaseBackoffMs;
 
     private final Optional<Integer> shareReleaseBackoffMaxMs;
 
@@ -259,17 +265,18 @@ public final class GroupConfig extends AbstractConfig {
             atLeast(100),
             MEDIUM,
             ShareGroupConfig.SHARE_GROUP_PARTITION_MAX_RECORD_LOCKS_DOC)
+        .define(SHARE_RELEASE_BACKOFF_MODE_CONFIG,
+            STRING,
+            SHARE_RELEASE_BACKOFF_MODE_DEFAULT,
+            ConfigDef.CaseInsensitiveValidString.in(Utils.enumOptions(ShareGroupReleaseBackoffMode.class)),
+            MEDIUM,
+            SHARE_RELEASE_BACKOFF_MODE_DOC)
         .define(SHARE_RELEASE_BACKOFF_MS_CONFIG,
             INT,
             SHARE_RELEASE_BACKOFF_MS_DEFAULT,
             atLeast(0),
             MEDIUM,
             SHARE_RELEASE_BACKOFF_MS_DOC)
-        .define(SHARE_RELEASE_BACKOFF_EXPONENTIAL_ENABLE_CONFIG,
-            BOOLEAN,
-            SHARE_RELEASE_BACKOFF_EXPONENTIAL_ENABLE_DEFAULT,
-            MEDIUM,
-            SHARE_RELEASE_BACKOFF_EXPONENTIAL_ENABLE_DOC)
         .define(SHARE_RELEASE_BACKOFF_MAX_MS_CONFIG,
             INT,
             ShareGroupConfig.SHARE_GROUP_MAX_RELEASE_BACKOFF_MS_DEFAULT,
@@ -398,8 +405,8 @@ public final class GroupConfig extends AbstractConfig {
         Map.entry(SHARE_RECORD_LOCK_DURATION_MS_CONFIG, Optional.of(ShareGroupConfig.SHARE_GROUP_RECORD_LOCK_DURATION_MS_CONFIG)),
         Map.entry(SHARE_DELIVERY_COUNT_LIMIT_CONFIG, Optional.of(ShareGroupConfig.SHARE_GROUP_DELIVERY_COUNT_LIMIT_CONFIG)),
         Map.entry(SHARE_PARTITION_MAX_RECORD_LOCKS_CONFIG, Optional.of(ShareGroupConfig.SHARE_GROUP_PARTITION_MAX_RECORD_LOCKS_CONFIG)),
+        Map.entry(SHARE_RELEASE_BACKOFF_MODE_CONFIG, Optional.empty()),
         Map.entry(SHARE_RELEASE_BACKOFF_MS_CONFIG, Optional.empty()),
-        Map.entry(SHARE_RELEASE_BACKOFF_EXPONENTIAL_ENABLE_CONFIG, Optional.empty()),
         // The default of the maximum release backoff is the broker's upper bound for it.
         Map.entry(SHARE_RELEASE_BACKOFF_MAX_MS_CONFIG, Optional.of(ShareGroupConfig.SHARE_GROUP_MAX_RELEASE_BACKOFF_MS_CONFIG)),
         Map.entry(SHARE_AUTO_OFFSET_RESET_CONFIG, Optional.empty()),
@@ -457,8 +464,9 @@ public final class GroupConfig extends AbstractConfig {
         this.shareRecordLockDurationMs = optionalInt(SHARE_RECORD_LOCK_DURATION_MS_CONFIG);
         this.shareDeliveryCountLimit = optionalInt(SHARE_DELIVERY_COUNT_LIMIT_CONFIG);
         this.sharePartitionMaxRecordLocks = optionalInt(SHARE_PARTITION_MAX_RECORD_LOCKS_CONFIG);
+        this.shareReleaseBackoffMode = optionalString(SHARE_RELEASE_BACKOFF_MODE_CONFIG)
+            .map(ShareGroupReleaseBackoffMode::fromString);
         this.shareReleaseBackoffMs = optionalInt(SHARE_RELEASE_BACKOFF_MS_CONFIG);
-        this.shareReleaseBackoffExponentialEnable = optionalBoolean(SHARE_RELEASE_BACKOFF_EXPONENTIAL_ENABLE_CONFIG);
         this.shareReleaseBackoffMaxMs = optionalInt(SHARE_RELEASE_BACKOFF_MAX_MS_CONFIG);
         this.shareAutoOffsetReset = optionalString(SHARE_AUTO_OFFSET_RESET_CONFIG)
             .map(ShareGroupAutoOffsetResetStrategy::fromString);
@@ -537,6 +545,25 @@ public final class GroupConfig extends AbstractConfig {
         GroupCoordinatorConfig groupCoordinatorConfig,
         ShareGroupConfig shareGroupConfig
     ) {
+        validate(newGroupConfig, Map.of(), groupCoordinatorConfig, shareGroupConfig);
+    }
+
+    /**
+     * Check that the given properties contain only valid group config names and that
+     * all values can be parsed and are valid. The values which are not changed are not
+     * validated against the broker-level bounds which are dynamic broker configs.
+     *
+     * @param newGroupConfig         The new unparsed group config overrides.
+     * @param existingGroupConfig    The existing unparsed group config overrides.
+     * @param groupCoordinatorConfig The group coordinator config.
+     * @param shareGroupConfig       The share group config.
+     */
+    public static void validate(
+        Map<String, String> newGroupConfig,
+        Map<String, String> existingGroupConfig,
+        GroupCoordinatorConfig groupCoordinatorConfig,
+        ShareGroupConfig shareGroupConfig
+    ) {
         validateNames(newGroupConfig);
         // ConfigDef silently de-duplicates LIST values during parsing, so inspect the raw value to make
         // sure an alterConfigs request with duplicate rack-aware assignment tags is rejected.
@@ -548,6 +575,42 @@ public final class GroupConfig extends AbstractConfig {
             groupCoordinatorConfig,
             shareGroupConfig
         );
+        validateReleaseBackoffValues(
+            parsed,
+            newGroupConfig,
+            existingGroupConfig,
+            shareGroupConfig
+        );
+    }
+
+    /**
+     * Validates the release backoff values against group.share.max.release.backoff.ms. As it is a dynamic
+     * broker config, a group value above it is capped when it is lowered, rather than rejected. Hence only
+     * the values which are set or changed are validated, so that lowering it does not prevent other
+     * configs of the group from being altered.
+     *
+     * @param parsed                 The parsed group config overrides.
+     * @param newGroupConfig         The new unparsed group config overrides.
+     * @param existingGroupConfig    The existing unparsed group config overrides.
+     * @param shareGroupConfig       The share group config.
+     */
+    private static void validateReleaseBackoffValues(
+        Map<String, Object> parsed,
+        Map<String, String> newGroupConfig,
+        Map<String, String> existingGroupConfig,
+        ShareGroupConfig shareGroupConfig
+    ) {
+        int maxReleaseBackoffMs = shareGroupConfig.shareGroupMaxReleaseBackoffMs();
+        for (String key : List.of(SHARE_RELEASE_BACKOFF_MS_CONFIG, SHARE_RELEASE_BACKOFF_MAX_MS_CONFIG)) {
+            if (!parsed.containsKey(key) || Objects.equals(newGroupConfig.get(key), existingGroupConfig.get(key))) {
+                continue;
+            }
+            int value = (Integer) parsed.get(key);
+            if (value > maxReleaseBackoffMs) {
+                throw new InvalidConfigurationException(key + " must be less than or equal to " +
+                    ShareGroupConfig.SHARE_GROUP_MAX_RELEASE_BACKOFF_MS_CONFIG + ", which is " + maxReleaseBackoffMs);
+            }
+        }
     }
 
     /**
@@ -632,16 +695,6 @@ public final class GroupConfig extends AbstractConfig {
             SHARE_PARTITION_MAX_RECORD_LOCKS_CONFIG,
             shareGroupConfig.shareGroupMinPartitionMaxRecordLocks(),
             shareGroupConfig.shareGroupMaxPartitionMaxRecordLocks()
-        );
-        validateIntMax(
-            parsed,
-            SHARE_RELEASE_BACKOFF_MS_CONFIG,
-            shareGroupConfig.shareGroupMaxReleaseBackoffMs()
-        );
-        validateIntMax(
-            parsed,
-            SHARE_RELEASE_BACKOFF_MAX_MS_CONFIG,
-            shareGroupConfig.shareGroupMaxReleaseBackoffMs()
         );
         validateIntRange(
             parsed,
@@ -914,18 +967,8 @@ public final class GroupConfig extends AbstractConfig {
             shareGroupConfig.shareGroupMinPartitionMaxRecordLocks(),
             shareGroupConfig.shareGroupMaxPartitionMaxRecordLocks()
         );
-        clampToMax(
-            evaluatedGroupConfig,
-            groupId,
-            SHARE_RELEASE_BACKOFF_MS_CONFIG,
-            shareGroupConfig.shareGroupMaxReleaseBackoffMs()
-        );
-        clampToMax(
-            evaluatedGroupConfig,
-            groupId,
-            SHARE_RELEASE_BACKOFF_MAX_MS_CONFIG,
-            shareGroupConfig.shareGroupMaxReleaseBackoffMs()
-        );
+        // The release backoff configs are not capped here. Their bound, group.share.max.release.backoff.ms, is
+        // a dynamic broker config, hence they are capped to its current value whenever they are used.
         clampToRange(
             evaluatedGroupConfig,
             groupId,
@@ -1217,17 +1260,17 @@ public final class GroupConfig extends AbstractConfig {
     }
 
     /**
+     * The share group release backoff mode.
+     */
+    public Optional<ShareGroupReleaseBackoffMode> shareReleaseBackoffMode() {
+        return shareReleaseBackoffMode;
+    }
+
+    /**
      * The share group release backoff milliseconds.
      */
     public Optional<Integer> shareReleaseBackoffMs() {
         return shareReleaseBackoffMs;
-    }
-
-    /**
-     * Whether the share group release backoff grows exponentially.
-     */
-    public Optional<Boolean> shareReleaseBackoffExponentialEnable() {
-        return shareReleaseBackoffExponentialEnable;
     }
 
     /**

@@ -41,6 +41,7 @@ import org.apache.kafka.common.utils.Time;
 import org.apache.kafka.common.utils.Utils;
 import org.apache.kafka.common.utils.internals.ExponentialBackoff;
 import org.apache.kafka.coordinator.group.ShareGroupAutoOffsetResetStrategy;
+import org.apache.kafka.coordinator.group.ShareGroupReleaseBackoffMode;
 import org.apache.kafka.coordinator.group.modern.share.ShareGroupConfigProvider;
 import org.apache.kafka.server.share.PartitionMetadataProvider;
 import org.apache.kafka.server.share.acknowledge.ShareAcknowledgementBatch;
@@ -114,14 +115,14 @@ public class SharePartition implements AutoCloseable {
     private static final int MINIMUM_THROTTLE_RECORDS_DELIVERY_LIMIT = 2;
 
     /**
-     * The factor by which the release backoff grows with each delivery attempt, when the share group
-     * enables exponential backoff. It is the same as for the retry backoff of clients.
+     * The factor by which the release backoff grows with each delivery attempt, when the release backoff
+     * mode of the share group is exponential. It is the same as for the retry backoff of clients.
      */
     private static final int RELEASE_BACKOFF_MULTIPLIER = 2;
 
     /**
-     * The jitter of the release backoff, when the share group enables exponential backoff. It is the
-     * same as for the retry backoff of clients.
+     * The jitter of the release backoff, when the release backoff mode of the share group is exponential.
+     * It is the same as for the retry backoff of clients.
      */
     private static final double RELEASE_BACKOFF_JITTER = 0.2;
 
@@ -235,14 +236,6 @@ public class SharePartition implements AutoCloseable {
     private final int defaultRecordLockDurationMs;
 
     /**
-     * This is the default value which is used unless the group has a configuration which overrides it.
-     * The maximum release backoff is the longest time for which a record stays unavailable for redelivery,
-     * after it is made available again by a release, an acquisition lock timeout or a consumer disconnect,
-     * when the share group enables exponential backoff. The default is the broker's upper bound for it.
-     */
-    private final int defaultReleaseBackoffMaxMs;
-
-    /**
      * The find next fetch offset is used to indicate if the next fetch offset should be recomputed.
      */
     private boolean findNextFetchOffset;
@@ -290,7 +283,8 @@ public class SharePartition implements AutoCloseable {
 
     /**
      * The redelivery delay timer tasks which have been scheduled and have not expired yet. The tasks are
-     * cancelled when the share partition is fenced or closed. Guarded by the write lock.
+     * cancelled when the share partition is fenced or closed, or when the redelivery delays are released.
+     * Guarded by the write lock.
      */
     private final Set<RedeliveryDelayTimerTask> pendingRedeliveryDelays;
 
@@ -382,7 +376,6 @@ public class SharePartition implements AutoCloseable {
         int defaultMaxInFlightRecords,
         int defaultMaxDeliveryCount,
         int defaultRecordLockDurationMs,
-        int defaultReleaseBackoffMaxMs,
         Timer timer,
         Time time,
         Persister persister,
@@ -394,7 +387,7 @@ public class SharePartition implements AutoCloseable {
         ShareGroupDLQManager shareGroupDLQManager
     ) {
         this(groupId, topicIdPartition, leaderEpoch, defaultMaxInFlightRecords, defaultMaxDeliveryCount, defaultRecordLockDurationMs,
-            defaultReleaseBackoffMaxMs, timer, time, persister, metadataProvider, delayedRequestNotifier, configProvider,
+            timer, time, persister, metadataProvider, delayedRequestNotifier, configProvider,
             SharePartitionState.EMPTY, listener, new SharePartitionMetrics(groupId, topicIdPartition.topic(), topicIdPartition.partition()),
             shareGroupDlqEnableSupplier, shareGroupDLQManager);
     }
@@ -408,7 +401,6 @@ public class SharePartition implements AutoCloseable {
         int defaultMaxInFlightRecords,
         int defaultMaxDeliveryCount,
         int defaultRecordLockDurationMs,
-        int defaultReleaseBackoffMaxMs,
         Timer timer,
         Time time,
         Persister persister,
@@ -431,7 +423,6 @@ public class SharePartition implements AutoCloseable {
         this.findNextFetchOffset = false;
         this.fetchLock = new AtomicReference<>(null);
         this.defaultRecordLockDurationMs = defaultRecordLockDurationMs;
-        this.defaultReleaseBackoffMaxMs = defaultReleaseBackoffMaxMs;
         this.timer = timer;
         this.time = time;
         this.loadStartTimeMs = time.hiResClockMs();
@@ -3377,32 +3368,15 @@ public class SharePartition implements AutoCloseable {
             lock.writeLock().lock();
             try {
                 pendingRedeliveryDelays.remove(timerTask);
-                // The timer task is cancelled when the share partition is fenced or closed.
+                // The timer task is cancelled when the share partition is fenced or closed, or when the
+                // redelivery delays are released because the share group no longer delays redeliveries.
                 if (timerTask.isCancelled() || partitionState != SharePartitionState.ACTIVE) {
                     log.debug("Redelivery delay timer task is cancelled or the share partition {}-{} is not active, "
                         + "not executing further.", groupId, topicIdPartition);
                     return;
                 }
 
-                // The records might have been acquired or archived after the delay started, or might be waiting
-                // for another delay, hence only clear the delay of the records which still reference this task.
-                Map.Entry<Long, InFlightBatch> floorEntry = cachedState.floorEntry(firstOffset);
-                long fromKey = floorEntry != null ? floorEntry.getKey() : firstOffset;
-                for (InFlightBatch inFlightBatch : cachedState.subMap(fromKey, true, lastOffset, true).values()) {
-                    if (inFlightBatch.offsetState() == null) {
-                        if (inFlightBatch.batchRedeliveryDelayTask() == timerTask) {
-                            inFlightBatch.clearBatchRedeliveryDelay();
-                            anyRecordAvailable = true;
-                        }
-                        continue;
-                    }
-                    for (InFlightState offsetState : inFlightBatch.offsetState().subMap(firstOffset, true, lastOffset, true).values()) {
-                        if (offsetState.redeliveryDelayTask() == timerTask) {
-                            offsetState.clearRedeliveryDelay();
-                            anyRecordAvailable = true;
-                        }
-                    }
-                }
+                anyRecordAvailable = clearRedeliveryDelay(timerTask);
                 if (anyRecordAvailable) {
                     updateFindNextFetchOffset(true);
                 }
@@ -3413,6 +3387,74 @@ public class SharePartition implements AutoCloseable {
             // requests for the share partition. The call should be made outside the lock to avoid deadlock.
             maybeCompleteDelayedShareFetchRequest(anyRecordAvailable);
         };
+    }
+
+    /**
+     * Clear the redelivery delay of the records which are waiting for the given timer task. The records might
+     * have been acquired or archived after the delay started, or might be waiting for another delay, hence only
+     * the delay of the records which still reference the task is cleared. The method must be called while
+     * holding the write lock.
+     *
+     * @param timerTask The redelivery delay timer task.
+     * @return true if the delay of any record was cleared, false otherwise.
+     */
+    private boolean clearRedeliveryDelay(RedeliveryDelayTimerTask timerTask) {
+        boolean anyRecordCleared = false;
+        long firstOffset = timerTask.firstOffset();
+        long lastOffset = timerTask.lastOffset();
+        Map.Entry<Long, InFlightBatch> floorEntry = cachedState.floorEntry(firstOffset);
+        long fromKey = floorEntry != null ? floorEntry.getKey() : firstOffset;
+        for (InFlightBatch inFlightBatch : cachedState.subMap(fromKey, true, lastOffset, true).values()) {
+            if (inFlightBatch.offsetState() == null) {
+                if (inFlightBatch.batchRedeliveryDelayTask() == timerTask) {
+                    inFlightBatch.clearBatchRedeliveryDelay();
+                    anyRecordCleared = true;
+                }
+                continue;
+            }
+            for (InFlightState offsetState : inFlightBatch.offsetState().subMap(firstOffset, true, lastOffset, true).values()) {
+                if (offsetState.redeliveryDelayTask() == timerTask) {
+                    offsetState.clearRedeliveryDelay();
+                    anyRecordCleared = true;
+                }
+            }
+        }
+        return anyRecordCleared;
+    }
+
+    /**
+     * Make the records which are waiting for their redelivery delay available for redelivery immediately. This
+     * is used when the share group no longer delays redeliveries, for example because its release backoff mode
+     * is set to off, so that the records do not keep waiting for the delays which started before. The pending
+     * delayed share fetch requests for the share partition are completed if any record becomes available.
+     * <p>
+     * The method can read from the log to complete the pending delayed share fetch requests, hence it should not
+     * be called on a thread which must not block, such as the thread which processes metadata updates.
+     */
+    void releaseRedeliveryDelays() {
+        boolean anyRecordAvailable = false;
+        lock.writeLock().lock();
+        try {
+            if (pendingRedeliveryDelays.isEmpty() || partitionState != SharePartitionState.ACTIVE) {
+                return;
+            }
+            for (RedeliveryDelayTimerTask timerTask : pendingRedeliveryDelays) {
+                // Cancel the task so that it does not run on expiry. If it has expired already and is waiting for
+                // the lock, it does nothing when it runs, as it is cancelled.
+                timerTask.cancel();
+                anyRecordAvailable |= clearRedeliveryDelay(timerTask);
+            }
+            log.debug("Released {} redelivery delays for share partition: {}-{}", pendingRedeliveryDelays.size(),
+                groupId, topicIdPartition);
+            pendingRedeliveryDelays.clear();
+            if (anyRecordAvailable) {
+                updateFindNextFetchOffset(true);
+            }
+        } finally {
+            lock.writeLock().unlock();
+        }
+        // The call should be made outside the lock to avoid deadlock.
+        maybeCompleteDelayedShareFetchRequest(anyRecordAvailable);
     }
 
     /**
@@ -3811,12 +3853,12 @@ public class SharePartition implements AutoCloseable {
 
     /**
      * Returns the delay before records become available for redelivery after their delivery attempt
-     * with the given delivery count has ended. By default, the delay is the release backoff of the share
-     * group, without jitter. If the share group enables exponential backoff, the delay doubles with each
-     * delivery attempt up to the maximum release backoff, with random jitter, as for the retry backoff of
-     * clients. If the release backoff is at least the maximum, every delay is the maximum, without jitter.
-     * The group configurations are within the broker's upper bound, as they are evaluated by the group
-     * config manager.
+     * with the given delivery count has ended. It depends on the release backoff mode of the share group.
+     * If the mode is off, there is no delay. If the mode is fixed, the delay is the release backoff, without
+     * jitter. If the mode is exponential, the delay doubles with each delivery attempt up to the maximum
+     * release backoff, with random jitter, as for the retry backoff of clients. If the release backoff is at
+     * least the maximum, every delay is the maximum, without jitter. The release backoffs are capped to the
+     * current value of the broker's upper bound for them.
      *
      * @param deliveryCount The delivery count of the delivery attempt which has ended.
      *
@@ -3824,14 +3866,18 @@ public class SharePartition implements AutoCloseable {
      */
     // Visible for testing
     long redeliveryDelayMs(int deliveryCount) {
+        ShareGroupReleaseBackoffMode mode = configProvider.releaseBackoffMode(groupId);
+        if (mode == ShareGroupReleaseBackoffMode.OFF) {
+            return 0;
+        }
         int releaseBackoffMs = configProvider.releaseBackoffMs(groupId);
         if (releaseBackoffMs <= 0) {
             return 0;
         }
-        if (!configProvider.isReleaseBackoffExponentialEnabled(groupId)) {
+        if (mode == ShareGroupReleaseBackoffMode.FIXED) {
             return releaseBackoffMs;
         }
-        int releaseBackoffMaxMs = configProvider.releaseBackoffMaxMsOrDefault(groupId, defaultReleaseBackoffMaxMs);
+        int releaseBackoffMaxMs = configProvider.releaseBackoffMaxMs(groupId);
         return new ExponentialBackoff(releaseBackoffMs, RELEASE_BACKOFF_MULTIPLIER, releaseBackoffMaxMs, RELEASE_BACKOFF_JITTER)
             .backoff(Math.max(deliveryCount - 1, 0));
     }

@@ -431,12 +431,6 @@ class BrokerServer(
         time,
       )
 
-      dynamicConfigHandlers = Map[ConfigType, ConfigHandler](
-        ConfigType.TOPIC -> new TopicConfigHandler(replicaManager, config, quotaManagers),
-        ConfigType.BROKER -> new BrokerConfigHandler(config, quotaManagers),
-        ConfigType.CLIENT_METRICS -> new ClientMetricsConfigHandler(clientMetricsManager),
-        ConfigType.GROUP -> new GroupConfigHandler(groupCoordinator))
-
       val featuresRemapped = BrokerFeatures.createDefaultFeatureMap(brokerFeatures)
 
       val brokerLifecycleChannelManager = new NodeToControllerChannelManagerImpl(
@@ -481,7 +475,6 @@ class BrokerServer(
         config.shareGroupConfig.shareGroupRecordLockDurationMs,
         config.shareGroupConfig.shareGroupDeliveryCountLimit,
         config.shareGroupConfig.shareGroupPartitionMaxRecordLocks,
-        config.shareGroupConfig.shareGroupMaxReleaseBackoffMs,
         config.remoteLogManagerConfig.remoteFetchMaxWaitMs().toLong,
         persister,
         new ShareGroupConfigProvider(groupConfigManager),
@@ -490,6 +483,14 @@ class BrokerServer(
         () => ShareVersion.fromFeatureLevel(metadataCache.features.finalizedFeatures.getOrDefault(ShareVersion.FEATURE_NAME, 0.toShort)).supportsShareGroupDLQ(),
         shareGroupDLQManager
       )
+
+      // The group config handler notifies the share partition manager of group config changes, hence the
+      // handlers are created after it.
+      dynamicConfigHandlers = Map[ConfigType, ConfigHandler](
+        ConfigType.TOPIC -> new TopicConfigHandler(replicaManager, config, quotaManagers),
+        ConfigType.BROKER -> new BrokerConfigHandler(config, quotaManagers),
+        ConfigType.CLIENT_METRICS -> new ClientMetricsConfigHandler(clientMetricsManager),
+        ConfigType.GROUP -> new GroupConfigHandler(groupCoordinator, sharePartitionManager))
 
       dataPlaneRequestProcessor = new KafkaApis(
         requestChannel = socketServer.dataPlaneRequestChannel,
@@ -589,6 +590,7 @@ class BrokerServer(
       // Register parts of the broker that can be reconfigured via dynamic configs.  This needs to
       // be done before we publish the dynamic configs, so that we don't miss anything.
       config.dynamicConfig.addReconfigurables(this)
+      config.dynamicConfig.addBrokerReconfigurable(new DynamicShareGroupConfig(sharePartitionManager))
 
       // Install all the metadata publishers.
       FutureUtils.waitWithLogging(logger.underlying, logIdent,

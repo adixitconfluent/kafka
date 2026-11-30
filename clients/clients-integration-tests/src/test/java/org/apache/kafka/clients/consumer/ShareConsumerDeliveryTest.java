@@ -33,6 +33,7 @@ import org.apache.kafka.common.test.api.ClusterTest;
 import org.apache.kafka.common.test.api.ClusterTestDefaults;
 import org.apache.kafka.common.test.api.Type;
 import org.apache.kafka.coordinator.group.GroupConfig;
+import org.apache.kafka.coordinator.group.modern.share.ShareGroupConfig;
 import org.apache.kafka.test.TestUtils;
 
 import org.junit.jupiter.api.Timeout;
@@ -346,6 +347,7 @@ public class ShareConsumerDeliveryTest extends ShareConsumerTestBase {
     public void testReleasedRecordIsRedeliveredAfterReleaseBackoff() {
         int releaseBackoffMs = 6000;
         alterShareAutoOffsetReset("group1", "earliest");
+        alterShareReleaseBackoffMode("group1", "fixed");
         alterShareReleaseBackoffMs("group1", releaseBackoffMs);
         try (Producer<byte[], byte[]> producer = createProducer();
              ShareConsumer<byte[], byte[]> shareConsumer = createShareConsumer(
@@ -380,6 +382,89 @@ public class ShareConsumerDeliveryTest extends ShareConsumerTestBase {
             assertEquals((short) 2, records.records(tp).get(0).deliveryCount().get());
             assertTrue(System.currentTimeMillis() - releaseTimeMs >= releaseBackoffMs,
                 "The released record was redelivered before the release backoff expired");
+        }
+    }
+
+    @ClusterTest
+    public void testTurningReleaseBackoffOffRedeliversWaitingRecord() {
+        alterShareAutoOffsetReset("group1", "earliest");
+        alterShareReleaseBackoffMode("group1", "fixed");
+        alterShareReleaseBackoffMs("group1", 60000);
+        assertWaitingRecordRedeliveredWhen(() -> alterShareReleaseBackoffMode("group1", "off"));
+    }
+
+    @ClusterTest
+    public void testBrokerMaximumOfZeroRedeliversWaitingRecord() {
+        alterShareAutoOffsetReset("group1", "earliest");
+        alterShareReleaseBackoffMode("group1", "fixed");
+        alterShareReleaseBackoffMs("group1", 60000);
+        assertWaitingRecordRedeliveredWhen(() ->
+            alterClusterBrokerConfig(ShareGroupConfig.SHARE_GROUP_MAX_RELEASE_BACKOFF_MS_CONFIG, "0"));
+    }
+
+    /**
+     * Releases a record of group1, whose release backoff is 60 seconds, and checks that the record is
+     * redelivered well before the backoff expires once the given action turns off the delay.
+     */
+    private void assertWaitingRecordRedeliveredWhen(Runnable turnOffDelay) {
+        try (Producer<byte[], byte[]> producer = createProducer();
+             ShareConsumer<byte[], byte[]> shareConsumer = createShareConsumer(
+                 "group1",
+                 Map.of(ConsumerConfig.SHARE_ACKNOWLEDGEMENT_MODE_CONFIG, EXPLICIT))) {
+
+            ProducerRecord<byte[], byte[]> record = new ProducerRecord<>(tp.topic(), tp.partition(), null,
+                "key".getBytes(), "value".getBytes());
+            producer.send(record);
+            producer.flush();
+
+            shareConsumer.subscribe(Set.of(tp.topic()));
+            ConsumerRecords<byte[], byte[]> records = waitedPoll(shareConsumer, 2500L, 1);
+            assertEquals(1, records.count());
+            assertEquals((short) 1, records.records(tp).get(0).deliveryCount().get());
+
+            // Release the record, it waits for the release backoff of 60 seconds.
+            shareConsumer.acknowledge(records.records(tp).get(0), AcknowledgeType.RELEASE);
+            long releaseTimeMs = System.currentTimeMillis();
+            Map<TopicIdPartition, Optional<KafkaException>> result = shareConsumer.commitSync();
+            assertEquals(1, result.size());
+            result.values().forEach(exception -> assertTrue(exception.isEmpty()));
+            records = shareConsumer.poll(Duration.ofMillis(2500));
+            assertEquals(0, records.count());
+
+            // Turning off the delay makes the waiting record available immediately.
+            turnOffDelay.run();
+            records = waitedPoll(shareConsumer, 2500L, 1);
+            assertEquals(1, records.count());
+            assertEquals((short) 2, records.records(tp).get(0).deliveryCount().get());
+            assertTrue(System.currentTimeMillis() - releaseTimeMs < 45000,
+                "The released record was not redelivered before its release backoff expired");
+        }
+    }
+
+    @ClusterTest
+    public void testReleaseBackoffAboveDynamicBrokerMaximumIsRejected() throws InterruptedException {
+        alterClusterBrokerConfig(ShareGroupConfig.SHARE_GROUP_MAX_RELEASE_BACKOFF_MS_CONFIG, "10000");
+        ConfigResource configResource = new ConfigResource(ConfigResource.Type.GROUP, "group1");
+        try (Admin adminClient = createAdminClient()) {
+            // The controller validates group configs against the new maximum once it has applied it. Each attempt
+            // sets another value, because only the values which are changed are validated against the maximum.
+            AtomicInteger releaseBackoffMs = new AtomicInteger(20000);
+            waitForCondition(() -> {
+                Map<ConfigResource, Collection<AlterConfigOp>> alterEntries = Map.of(configResource, List.of(new AlterConfigOp(
+                    new ConfigEntry(GroupConfig.SHARE_RELEASE_BACKOFF_MS_CONFIG, Integer.toString(releaseBackoffMs.incrementAndGet())),
+                    AlterConfigOp.OpType.SET)));
+                try {
+                    adminClient.incrementalAlterConfigs(alterEntries).all().get();
+                    return false;
+                } catch (ExecutionException e) {
+                    return e.getCause() instanceof InvalidConfigurationException;
+                }
+            }, DEFAULT_MAX_WAIT_MS, 100L, () -> "A release backoff above the dynamic broker maximum was not rejected");
+
+            // A value within the new maximum is accepted.
+            Map<ConfigResource, Collection<AlterConfigOp>> alterEntries = Map.of(configResource, List.of(new AlterConfigOp(
+                new ConfigEntry(GroupConfig.SHARE_RELEASE_BACKOFF_MS_CONFIG, "10000"), AlterConfigOp.OpType.SET)));
+            assertDoesNotThrow(() -> adminClient.incrementalAlterConfigs(alterEntries).all().get());
         }
     }
 

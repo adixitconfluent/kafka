@@ -553,6 +553,24 @@ public abstract class ShareConsumerTestBase {
         alterShareGroupConfig(groupId, GroupConfig.SHARE_RELEASE_BACKOFF_MS_CONFIG, Integer.toString(newValue));
     }
 
+    protected void alterShareReleaseBackoffMode(String groupId, String newValue) {
+        alterShareGroupConfig(groupId, GroupConfig.SHARE_RELEASE_BACKOFF_MODE_CONFIG, newValue);
+    }
+
+    /**
+     * Alter a dynamic broker config at the cluster level, so that it applies to all brokers and controllers.
+     */
+    protected void alterClusterBrokerConfig(String configKey, String newValue) {
+        ConfigResource configResource = new ConfigResource(ConfigResource.Type.BROKER, "");
+        Map<ConfigResource, Collection<AlterConfigOp>> alterEntries = Map.of(configResource, List.of(new AlterConfigOp(
+            new ConfigEntry(configKey, newValue), AlterConfigOp.OpType.SET)));
+        try (Admin adminClient = createAdminClient()) {
+            assertDoesNotThrow(() -> adminClient.incrementalAlterConfigs(alterEntries)
+                .all()
+                .get(60, TimeUnit.SECONDS), "Failed to alter configs");
+        }
+    }
+
     /**
      * Test utility which encapsulates a {@link ShareConsumer} whose record processing
      * behavior can be supplied as a function argument.

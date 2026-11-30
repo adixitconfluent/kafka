@@ -22,6 +22,7 @@ import java.util.{Optional, Properties, Map => JMap}
 import java.util.concurrent.{CompletionStage, TimeUnit}
 import java.util.concurrent.atomic.AtomicReference
 import kafka.network.{DataPlaneAcceptor, SocketServer}
+import kafka.server.share.SharePartitionManager
 import kafka.utils.TestUtils
 import org.apache.kafka.common.{Endpoint, Reconfigurable, Uuid}
 import org.apache.kafka.common.acl.{AclBinding, AclBindingFilter}
@@ -31,13 +32,14 @@ import org.apache.kafka.common.metrics.{JmxReporter, KafkaMetric, Metrics, Metri
 import org.apache.kafka.common.network.ListenerName
 import org.apache.kafka.common.security.auth.SecurityProtocol
 import org.apache.kafka.coordinator.group.GroupCoordinatorConfig
+import org.apache.kafka.coordinator.group.modern.share.ShareGroupConfig
 import org.apache.kafka.coordinator.share.ShareCoordinatorConfig
 import org.apache.kafka.raft.{KRaftConfigs, QuorumConfig}
 import org.apache.kafka.network.{SocketServerConfigs, SocketServer => JSocketServer}
 import org.apache.kafka.server.DynamicThreadPool
 import org.apache.kafka.server.authorizer._
 import org.apache.kafka.server.common.DirectoryEventHandler
-import org.apache.kafka.server.config.{ReplicationConfigs, ServerConfigs, ServerLogConfigs}
+import org.apache.kafka.server.config.{ReplicationConfigs, ServerConfigs, ServerLogConfigs, DynamicBrokerConfig => JDynamicBrokerConfig}
 import org.apache.kafka.server.log.remote.storage.{RemoteLogManager, RemoteLogManagerConfig}
 import org.apache.kafka.server.metrics.{ClientTelemetryExporterPlugin, KafkaYammerMetrics, MetricConfigs}
 import org.apache.kafka.server.quota.QuotaFactory
@@ -1346,6 +1348,42 @@ class DynamicBrokerConfigTest {
     assertEquals(true, config.groupCoordinatorConfig.shareGroupAssignorOffloadEnable())
     assertEquals(250, config.groupCoordinatorConfig.streamsGroupAssignmentIntervalMs())
     assertEquals(true, config.groupCoordinatorConfig.streamsGroupAssignorOffloadEnable())
+  }
+
+  @Test
+  def testDynamicShareGroupConfig(): Unit = {
+    assertTrue(JDynamicBrokerConfig.ALL_DYNAMIC_CONFIGS.contains(ShareGroupConfig.SHARE_GROUP_MAX_RELEASE_BACKOFF_MS_CONFIG))
+    assertEquals("cluster-wide", JDynamicBrokerConfig.dynamicConfigUpdateModes().get(ShareGroupConfig.SHARE_GROUP_MAX_RELEASE_BACKOFF_MS_CONFIG))
+
+    val origProps = TestUtils.createBrokerConfig(0, port = 8181)
+    origProps.put(ShareGroupConfig.SHARE_GROUP_MAX_RELEASE_BACKOFF_MS_CONFIG, "30000")
+    val config = KafkaConfig(origProps)
+    config.dynamicConfig.initialize(None)
+    val sharePartitionManager = mock(classOf[SharePartitionManager])
+    config.dynamicConfig.addBrokerReconfigurable(new DynamicShareGroupConfig(sharePartitionManager))
+    assertEquals(30000, config.shareGroupConfig.shareGroupMaxReleaseBackoffMs())
+
+    // The share partition manager is told about the new maximum, which applies to the delays starting after it.
+    val props = new Properties()
+    props.put(ShareGroupConfig.SHARE_GROUP_MAX_RELEASE_BACKOFF_MS_CONFIG, "10000")
+    config.dynamicConfig.updateDefaultConfig(props)
+    assertEquals(10000, config.shareGroupConfig.shareGroupMaxReleaseBackoffMs())
+    verify(sharePartitionManager).onMaxReleaseBackoffUpdate(10000)
+
+    // A maximum of 0 turns off the delay for all share groups.
+    props.put(ShareGroupConfig.SHARE_GROUP_MAX_RELEASE_BACKOFF_MS_CONFIG, "0")
+    config.dynamicConfig.updateDefaultConfig(props)
+    assertEquals(0, config.shareGroupConfig.shareGroupMaxReleaseBackoffMs())
+    verify(sharePartitionManager).onMaxReleaseBackoffUpdate(0)
+
+    // A config change which does not change the maximum does not notify the share partition manager.
+    props.put(GroupCoordinatorConfig.SHARE_GROUP_ASSIGNMENT_INTERVAL_MS_CONFIG, "2000")
+    config.dynamicConfig.updateDefaultConfig(props)
+    verifyNoMoreInteractions(sharePartitionManager)
+
+    // An invalid value is rejected.
+    props.put(ShareGroupConfig.SHARE_GROUP_MAX_RELEASE_BACKOFF_MS_CONFIG, "3600001")
+    assertThrows(classOf[ConfigException], () => config.dynamicConfig.validate(props, perBrokerConfig = false))
   }
 
   @Test

@@ -18,6 +18,7 @@
 package kafka.server
 
 import java.util.{Collections, Properties}
+import kafka.server.share.SharePartitionManager
 import org.apache.kafka.server.quota.QuotaFactory.QuotaManagers
 import kafka.utils.Logging
 import org.apache.kafka.server.config.QuotaConfig
@@ -180,8 +181,12 @@ class ClientMetricsConfigHandler(private val clientMetricsManager: ClientMetrics
 /**
  * The GroupConfigHandler will process individual group config changes.
  */
-class GroupConfigHandler(private val groupCoordinator: GroupCoordinator) extends ConfigHandler with Logging {
+class GroupConfigHandler(private val groupCoordinator: GroupCoordinator,
+                         private val sharePartitionManager: SharePartitionManager) extends ConfigHandler with Logging {
   override def processConfigChanges(groupId: String, properties: Properties): Unit = {
     groupCoordinator.updateGroupConfig(groupId, properties)
+    // If the group is a share group which no longer delays redeliveries, the records waiting for their
+    // redelivery delay are made available immediately.
+    sharePartitionManager.onGroupConfigUpdate(groupId)
   }
 }

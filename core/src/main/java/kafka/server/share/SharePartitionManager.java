@@ -149,13 +149,6 @@ public class SharePartitionManager implements AutoCloseable {
     private final int maxDeliveryCount;
 
     /**
-     * The default maximum release backoff is the longest time in milliseconds for which a record stays unavailable
-     * for redelivery, after it is released, its acquisition lock times out, or the consumer holding it disconnects,
-     * when the share group enables exponential backoff. It is the broker's upper bound for the release backoff.
-     * This default value can be overridden by a group-specific configuration.
-     */
-    private final int defaultReleaseBackoffMaxMs;
-    /**
      * The max wait time for a share fetch request having remote storage fetch.
      */
     private final long remoteFetchMaxWaitMs;
@@ -196,7 +189,6 @@ public class SharePartitionManager implements AutoCloseable {
         int defaultRecordLockDurationMs,
         int maxDeliveryCount,
         int maxInFlightRecords,
-        int defaultReleaseBackoffMaxMs,
         long remoteFetchMaxWaitMs,
         Persister persister,
         ShareGroupConfigProvider configProvider,
@@ -215,7 +207,6 @@ public class SharePartitionManager implements AutoCloseable {
             defaultRecordLockDurationMs,
             maxDeliveryCount,
             maxInFlightRecords,
-            defaultReleaseBackoffMaxMs,
             remoteFetchMaxWaitMs,
             persister,
             configProvider,
@@ -238,7 +229,6 @@ public class SharePartitionManager implements AutoCloseable {
         int defaultRecordLockDurationMs,
         int maxDeliveryCount,
         int maxInFlightRecords,
-        int defaultReleaseBackoffMaxMs,
         long remoteFetchMaxWaitMs,
         Persister persister,
         ShareGroupConfigProvider configProvider,
@@ -259,7 +249,6 @@ public class SharePartitionManager implements AutoCloseable {
                 new SystemTimer("share-group-lock-timeout")),
             maxDeliveryCount,
             maxInFlightRecords,
-            defaultReleaseBackoffMaxMs,
             remoteFetchMaxWaitMs,
             persister,
             configProvider,
@@ -284,7 +273,6 @@ public class SharePartitionManager implements AutoCloseable {
             Timer timer,
             int maxDeliveryCount,
             int maxInFlightRecords,
-            int defaultReleaseBackoffMaxMs,
             long remoteFetchMaxWaitMs,
             Persister persister,
             ShareGroupConfigProvider configProvider,
@@ -304,7 +292,6 @@ public class SharePartitionManager implements AutoCloseable {
         this.timer = timer;
         this.maxDeliveryCount = maxDeliveryCount;
         this.maxInFlightRecords = maxInFlightRecords;
-        this.defaultReleaseBackoffMaxMs = defaultReleaseBackoffMaxMs;
         this.remoteFetchMaxWaitMs = remoteFetchMaxWaitMs;
         this.persister = persister;
         this.configProvider = configProvider;
@@ -681,6 +668,60 @@ public class SharePartitionManager implements AutoCloseable {
     }
 
     /**
+     * The handler for a change to the configuration of a group. If the share group no longer delays redeliveries,
+     * for example because its release backoff mode is set to off, the records of its share partitions which are
+     * waiting for their redelivery delay are made available for redelivery immediately.
+     * <p>
+     * Whether the share group delays redeliveries is checked when the configuration changes, so that turning the
+     * delay off and on again quickly still makes the waiting records available.
+     *
+     * @param groupId The group id whose configuration has changed.
+     */
+    public void onGroupConfigUpdate(String groupId) {
+        if (configProvider.isReleaseBackoffEnabled(groupId)) {
+            return;
+        }
+        Set<TopicIdPartition> topicIdPartitions = partitionCache.topicIdPartitionsForGroup(groupId);
+        if (topicIdPartitions.isEmpty()) {
+            return;
+        }
+        List<SharePartitionKey> sharePartitionKeys = new ArrayList<>(topicIdPartitions.size());
+        topicIdPartitions.forEach(topicIdPartition -> sharePartitionKeys.add(new SharePartitionKey(groupId, topicIdPartition)));
+        releaseRedeliveryDelays(sharePartitionKeys);
+    }
+
+    /**
+     * The handler for a change to the broker's upper bound for the release backoff of share groups. If it is 0,
+     * no share group delays redeliveries, hence the records of all share partitions which are waiting for their
+     * redelivery delay are made available for redelivery immediately.
+     *
+     * @param maxReleaseBackoffMs The new upper bound for the release backoff in milliseconds.
+     */
+    public void onMaxReleaseBackoffUpdate(int maxReleaseBackoffMs) {
+        if (maxReleaseBackoffMs > 0) {
+            return;
+        }
+        List<SharePartitionKey> sharePartitionKeys = new ArrayList<>(partitionCache.cachedSharePartitionKeys());
+        if (sharePartitionKeys.isEmpty()) {
+            return;
+        }
+        releaseRedeliveryDelays(sharePartitionKeys);
+    }
+
+    /**
+     * Make the records of the given share partitions which are waiting for their redelivery delay available for
+     * redelivery immediately. The configuration changes are processed on the thread which processes metadata updates,
+     * while making the records available completes the pending delayed share fetch requests, which can read from the
+     * log. Hence the records are made available on the timer thread, as when a redelivery delay expires.
+     *
+     * @param sharePartitionKeys The keys of the share partitions.
+     */
+    private void releaseRedeliveryDelays(List<SharePartitionKey> sharePartitionKeys) {
+        log.debug("Releasing the redelivery delays of share partitions {}", sharePartitionKeys);
+        timer.add(new ReleaseRedeliveryDelaysTimerTask(sharePartitionKeys, partitionCache));
+    }
+
+    /**
      * The cachedTopicIdPartitionsInShareSession method is used to get the cached topic-partitions in the share session.
      *
      * @param groupId The group id in the share fetch request.
@@ -816,7 +857,6 @@ public class SharePartitionManager implements AutoCloseable {
                             maxInFlightRecords,
                             maxDeliveryCount,
                             defaultRecordLockDurationMs,
-                            defaultReleaseBackoffMaxMs,
                             timer,
                             time,
                             persister,
@@ -993,6 +1033,38 @@ public class SharePartitionManager implements AutoCloseable {
                 topicIdPartitions.forEach(topicIdPartition ->
                     removeSharePartitionFromCache(new SharePartitionKey(groupId, topicIdPartition), partitionCache, metadataProvider, delayedRequestNotifier)
                 );
+            }
+        }
+    }
+
+    /**
+     * The ReleaseRedeliveryDelaysTimerTask makes the records of share partitions which are waiting for their redelivery
+     * delay available for redelivery immediately. It has no delay, hence it runs on the timer thread as soon as it is added.
+     */
+    private static class ReleaseRedeliveryDelaysTimerTask extends TimerTask {
+
+        private final List<SharePartitionKey> sharePartitionKeys;
+        private final SharePartitionCache partitionCache;
+
+        ReleaseRedeliveryDelaysTimerTask(List<SharePartitionKey> sharePartitionKeys, SharePartitionCache partitionCache) {
+            super(0);
+            this.sharePartitionKeys = sharePartitionKeys;
+            this.partitionCache = partitionCache;
+        }
+
+        @Override
+        public void run() {
+            for (SharePartitionKey sharePartitionKey : sharePartitionKeys) {
+                // The share partition might have been removed from the cache since the task was added.
+                SharePartition sharePartition = partitionCache.get(sharePartitionKey);
+                if (sharePartition == null) {
+                    continue;
+                }
+                try {
+                    sharePartition.releaseRedeliveryDelays();
+                } catch (Exception e) {
+                    log.error("Error releasing the redelivery delays of share partition {}", sharePartitionKey, e);
+                }
             }
         }
     }
